@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Split a VeraCrypt container into fixed-size chunks inside a git repo.
+# Only chunks whose bytes changed are rewritten, so git stores only those.
+set -euo pipefail
+shopt -s nullglob
+
+usage() {
+  cat <<U
+usage: vc-pack [-s SIZE] [-c] CONTAINER DIR
+  CONTAINER  VeraCrypt volume file (must be dismounted)
+  DIR        directory inside a git repo to hold the chunks
+  -s SIZE    chunk size for split(1), default 1M (fixed after first pack)
+  -c         git add + commit after packing
+U
+  exit 2
+}
+
+size= commit=0
+while getopts "s:ch" o; do
+  case $o in s) size=$OPTARG ;; c) commit=1 ;; *) usage ;; esac
+done
+shift $((OPTIND - 1))
+[[ $# -eq 2 ]] || usage
+container=$1 dir=$2
+die() { echo "vc-pack: $*" >&2; exit 1; }
+
+[[ -f $container ]] || die "no such file: $container"
+[[ -s $container ]] || die "container is empty"
+mkdir -p "$dir"
+gitdir=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null) || die "$dir is not inside a git repo"
+abs=$(realpath "$container")
+case "$abs/" in "$(realpath "$dir")"/*) die "container must not live inside DIR" ;; esac
+
+# Packing a mounted volume can capture a half-written filesystem.
+if command -v veracrypt >/dev/null && veracrypt --text --list 2>/dev/null | grep -qF -- "$abs"; then
+  die "container is mounted; dismount it first (veracrypt -d)"
+fi
+if command -v losetup >/dev/null && [[ -n $(losetup -j "$abs" 2>/dev/null) ]]; then
+  die "container is attached to a loop device; dismount it first"
+fi
+
+# Chunk size is part of the layout: changing it would rewrite every chunk.
+if [[ -f $dir/MANIFEST ]]; then
+  prev=$(sed -n 's/^chunk=//p' "$dir/MANIFEST")
+  [[ -z $size || $size == "$prev" ]] || die "repo uses chunk size $prev, not $size"
+  size=$prev
+fi
+size=${size:-1M}
+
+tmp=$(mktemp -d "$gitdir/vc-pack.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+split -b "$size" -d -a 6 -- "$abs" "$tmp/"
+total=$(stat -c %s "$abs")
+sum=$(sha256sum "$abs" | cut -d' ' -f1)
+
+changed=0 kept=0 removed=0
+mkdir -p "$dir/chunks"
+for f in "$tmp"/*; do
+  n=${f##*/}
+  if cmp -s -- "$f" "$dir/chunks/$n"; then
+    kept=$((kept + 1))
+  else
+    mv -f -- "$f" "$dir/chunks/$n"
+    changed=$((changed + 1))
+  fi
+done
+count=$((changed + kept))
+# Drop chunks past the new end (only happens if the container shrank).
+for f in "$dir"/chunks/*; do
+  n=${f##*/}
+  if [[ ! $n =~ ^[0-9]{6}$ ]] || (( 10#$n >= count )); then
+    rm -f -- "$f"; removed=$((removed + 1))
+  fi
+done
+
+printf 'format=vc-split-1\nchunk=%s\nsize=%s\nsha256=%s\n' "$size" "$total" "$sum" > "$dir/MANIFEST"
+echo "packed $count chunks: $changed changed, $kept unchanged, $removed removed"
+
+if (( commit )); then
+  git -C "$dir" add -A -- .
+  if git -C "$dir" diff --cached --quiet -- .; then
+    echo "nothing to commit"
+  else
+    git -C "$dir" commit -q -m "update" -- . && echo "committed"
+  fi
+fi

@@ -1,0 +1,4 @@
+# never commit containers or keyfiles
+*.hc
+*.key
+.vc-unpack.*

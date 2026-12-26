@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Reassemble a VeraCrypt container from chunks written by vc-pack.
+# Verifies size and SHA-256; writes nothing unless both match.
+set -euo pipefail
+shopt -s nullglob
+
+usage() { echo "usage: vc-unpack [-f] DIR CONTAINER   (-f: overwrite existing CONTAINER)" >&2; exit 2; }
+force=0
+while getopts "fh" o; do case $o in f) force=1 ;; *) usage ;; esac; done
+shift $((OPTIND - 1))
+[[ $# -eq 2 ]] || usage
+dir=$1 out=$2
+die() { echo "vc-unpack: $*" >&2; exit 1; }
+
+[[ -f $dir/MANIFEST ]] || die "no MANIFEST in $dir (not a vc-pack directory?)"
+[[ $(sed -n 's/^format=//p' "$dir/MANIFEST") == vc-split-1 ]] || die "unknown format"
+want_size=$(sed -n 's/^size=//p' "$dir/MANIFEST")
+want_sum=$(sed -n 's/^sha256=//p' "$dir/MANIFEST")
+[[ -e $out && $force -eq 0 ]] && die "$out exists (use -f to overwrite)"
+
+mapfile -t parts < <(find "$dir/chunks" -maxdepth 1 -type f -name '[0-9][0-9][0-9][0-9][0-9][0-9]' | sort)
+(( ${#parts[@]} )) || die "no chunks found"
+for i in "${!parts[@]}"; do
+  [[ ${parts[i]##*/} == $(printf '%06d' "$i") ]] || die "chunk $(printf '%06d' "$i") is missing"
+done
+
+mkdir -p "$(dirname -- "$out")"
+tmp=$(mktemp "$(dirname -- "$out")/.vc-unpack.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat -- "${parts[@]}" > "$tmp"
+
+[[ $(stat -c %s "$tmp") == "$want_size" ]] || die "size mismatch; refusing to write $out"
+[[ $(sha256sum "$tmp" | cut -d' ' -f1) == "$want_sum" ]] || die "checksum mismatch; refusing to write $out"
+chmod 600 "$tmp"
+mv -f -- "$tmp" "$out"
+trap - EXIT
+echo "restored $out ($want_size bytes, checksum ok)"
